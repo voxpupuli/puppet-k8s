@@ -41,14 +41,14 @@ Puppet::Type.type(:kubectl_apply).provide(:kubectl) do
   end
 
   def content_diff(content, store: true)
-    diff = Puppet::Util::K8s.content_diff(resource[:content], content)
+    diff = Puppet::Util::K8s.content_diff(desired_content, content)
 
     @resource_diff = diff if store
     diff
   end
 
   def resource_hash
-    hash = resource[:content]
+    hash = desired_content
 
     hash['apiVersion'] = resource[:api_version]
     hash['kind'] = resource[:kind]
@@ -61,6 +61,10 @@ Puppet::Type.type(:kubectl_apply).provide(:kubectl) do
   end
 
   private
+
+  def desired_content
+    @desired_content ||= resource.secret? ? Puppet::Util::K8s.fold_string_data(resource[:content]) : resource[:content]
+  end
 
   def kubectl_get
     @data ||= kubectl_cmd 'get', resource[:kind], resource[:resource_name], '--output', 'json'

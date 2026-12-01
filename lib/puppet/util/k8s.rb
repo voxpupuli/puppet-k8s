@@ -1,8 +1,24 @@
 # frozen_string_literal: true
 
+require 'base64'
+
 module Puppet::Util
   # Utility methods for K8s
   module K8s
+    # The API server never returns stringData, so fold it into base64 data to compare with the live object
+    def self.fold_string_data(content)
+      string_key = content.keys.find { |k| k.to_s == 'stringData' }
+      return content unless string_key
+
+      string_data = content[string_key]
+      raise Puppet::Error, 'stringData must be a Hash' unless string_data.is_a?(Hash)
+
+      data_key = content.keys.find { |k| k.to_s == 'data' } || 'data'
+      encoded  = string_data.to_h { |k, v| [k.to_s, v.nil? ? nil : Base64.strict_encode64(v.to_s)] }
+
+      content.reject { |k, _| k == string_key }.merge(data_key => (content[data_key] || {}).merge(encoded))
+    end
+
     def self.content_diff(local, content)
       delete_merge = proc do |hash1, hash2|
         hash2.each_pair do |key, value|

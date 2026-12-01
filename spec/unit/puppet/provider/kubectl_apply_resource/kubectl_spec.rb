@@ -408,6 +408,45 @@ RSpec.describe kubectl_provider do
       end
     end
 
+    context 'when a Secret is written with stringData' do
+      let(:resource_properties) do
+        {
+          ensure: :present,
+          name: name,
+          namespace: 'kube-system',
+
+          api_version: 'v1',
+          kind: 'Secret',
+
+          content: {
+            'type' => 'Opaque',
+            'data' => { 'kept' => 'a2VwdA==' },
+            'stringData' => { 'token' => 'value' },
+          },
+        }
+      end
+
+      let(:upstream_data) do
+        {
+          'apiVersion' => 'v1',
+          'kind' => 'Secret',
+          'type' => 'Opaque',
+          'metadata' => { 'name' => name, 'namespace' => 'kube-system' },
+          'data' => { 'kept' => 'a2VwdA==', 'token' => 'dmFsdWU=' },
+        }
+      end
+
+      it 'compares equal to the live object, which holds the value in base64 data' do
+        expect(provider.content_diff(upstream_data)).to eq({})
+      end
+
+      it 'patches only the changed value, in base64 data' do
+        upstream_data['data']['token'] = 'b2xk'
+
+        expect(provider.content_diff(upstream_data)).to eq('data' => { 'token' => 'dmFsdWU=' })
+      end
+    end
+
     context 'with kubeconfig' do
       let(:resource_properties) do
         {
