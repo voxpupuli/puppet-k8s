@@ -24,14 +24,16 @@ describe 'k8s::server::bootstrap_token' do
           namespace: 'kube-system',
           api_version: 'v1',
           kind: 'Secret',
-          content: {
-            'type' => 'bootstrap.kubernetes.io/token',
-            'data' => {
-              'token-id' => 'bmFtZXZh', # 'nameva'
-              'token-secret' => 'c29tZTBzZWNyZXQwdmFsdQ==', # 'some0secret0valu'
-              'usage-bootstrap-authentication' => 'dHJ1ZQ==', # true
-            }
-          }
+          content: sensitive(
+            {
+              'type' => 'bootstrap.kubernetes.io/token',
+              'data' => {
+                'token-id' => 'bmFtZXZh', # 'nameva'
+                'token-secret' => 'c29tZTBzZWNyZXQwdmFsdQ==', # 'some0secret0valu'
+                'usage-bootstrap-authentication' => 'dHJ1ZQ==', # true
+              },
+            },
+          ),
         )
       end
 

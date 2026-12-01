@@ -13,27 +13,22 @@ Puppet::Type.type(:kubectl_apply).provide(:kubectl) do
   def exists?
     data = kubectl_get
     return false unless exists_in_cluster
-
-    diff = content_diff(data)
     return true if resource[:ensure].to_s == 'absent' || resource[:update] == false
 
-    diff.empty?
+    content_diff(data).empty?
   end
 
   def create
-    tempfile = Tempfile.new('kubectl_apply')
-    tempfile.write resource_hash.to_json
-    tempfile.flush
     if resource[:recreate] && resource_diff && exists_in_cluster
-      kubectl_cmd 'delete', '-f', tempfile.path, '--cascade=orphan', '--wait=false'
-      kubectl_cmd 'create', '-f', tempfile.path
+      with_json_file(resource_hash) do |object_path|
+        kubectl_cmd 'delete', '-f', object_path, '--cascade=orphan', '--wait=false'
+        kubectl_cmd 'create', '-f', object_path
+      end
     elsif resource_diff && exists_in_cluster
-      kubectl_cmd 'patch', '-f', tempfile.path, '-p', resource_diff.to_json, '--type', 'merge'
+      patch_object
     elsif !exists_in_cluster
-      kubectl_cmd 'create', '-f', tempfile.path
+      with_json_file(resource_hash) { |object_path| kubectl_cmd 'create', '-f', object_path }
     end
-  ensure
-    tempfile.close!
   end
 
   def destroy
@@ -41,53 +36,148 @@ Puppet::Type.type(:kubectl_apply).provide(:kubectl) do
   end
 
   def content_diff(content, store: true)
-    diff = Puppet::Util::K8s.content_diff(resource[:content], content)
+    diff = Puppet::Util::K8s.content_diff(desired_content, content)
 
     @resource_diff = diff if store
     diff
   end
 
   def resource_hash
-    hash = resource[:content]
-
-    hash['apiVersion'] = resource[:api_version]
-    hash['kind'] = resource[:kind]
-
-    metadata = hash['metadata'] ||= {}
-    metadata['name'] = resource[:resource_name]
+    metadata = (desired_content['metadata'] || {}).merge('name' => resource[:resource_name])
     metadata['namespace'] = resource[:namespace] if resource[:namespace]
 
-    hash
+    desired_content.merge(
+      'apiVersion' => resource[:api_version],
+      'kind' => resource[:kind],
+      'metadata' => metadata,
+    )
   end
 
   private
 
-  def kubectl_get
-    @data ||= kubectl_cmd 'get', resource[:kind], resource[:resource_name], '--output', 'json'
-    @exists_in_cluster = true
-    JSON.parse(@data)
-  rescue Puppet::ExecutionFailure => e
-    if %r{Error from server \(NotFound\)}.match?(e.message)
-      @exists_in_cluster = false
-      return {}
+  def desired_content
+    @desired_content ||= Puppet::Util::K8s.desired_content(resource[:content], resource.secret?)
+  end
+
+  def with_json_file(object)
+    Tempfile.create('kubectl_apply') do |file|
+      file.write object.to_json
+      file.flush
+      yield file.path
+    end
+  end
+
+  def patch_object
+    unless resource.sensitive_content?
+      return with_json_file(resource_hash) do |object_path|
+        kubectl_cmd 'patch', '-f', object_path, '-p', resource_diff.to_json, '--type', 'merge'
+      end
     end
 
-    raise
-  rescue StandardError => e
-    raise Puppet::Error, "#{e.class}: #{e}"
+    with_json_file(sensitive_patch_body) do |patch_path|
+      kubectl_cmd 'patch', resource[:kind], resource[:resource_name], '--type', 'merge', '--patch-file', patch_path
+    end
+  end
+
+  def sensitive_patch_body
+    return resource_diff unless last_applied_annotation_present?
+
+    # The annotation holds an earlier copy of the values, so null it
+    metadata    = resource_diff['metadata'] || {}
+    annotations = (metadata['annotations'] || {}).merge(last_applied_annotation => nil)
+
+    resource_diff.merge('metadata' => metadata.merge('annotations' => annotations))
+  end
+
+  def last_applied_annotation
+    'kubectl.kubernetes.io/last-applied-configuration'
+  end
+
+  def last_applied_annotation_present?
+    exists_in_cluster && !@live_object&.dig('metadata', 'annotations', last_applied_annotation).nil?
+  end
+
+  def kubectl_get
+    return @live_object if @live_object
+
+    output = kubectl_cmd 'get', resource[:kind], resource[:resource_name], '--ignore-not-found', '--output', 'json'
+    @exists_in_cluster = !output.strip.empty?
+    @live_object = @exists_in_cluster ? JSON.parse(output) : {}
+    warn_about_last_applied_annotation
+    @live_object
+  rescue JSON::ParserError
+    # The parser's message quotes the live object
+    raise Puppet::Error, "Could not parse the live #{resource[:kind]} #{resource.nice_name} as JSON"
+  end
+
+  def warn_about_last_applied_annotation
+    return unless resource.sensitive_content? && resource[:ensure].to_s != 'absent' && last_applied_annotation_present?
+
+    resource.warning("The live object carries a #{last_applied_annotation} annotation, which holds an earlier copy of its values; remove it")
   end
 
   def kubectl_cmd(*args)
-    params = []
-    if resource[:namespace]
-      params << '--namespace'
-      params << resource[:namespace]
-    end
-    if resource[:kubeconfig]
-      params << '--kubeconfig'
-      params << resource[:kubeconfig]
-    end
+    return kubectl(*connection_args, *args) unless resource.sensitive_content?
 
-    kubectl(*params, *args)
+    command     = [command(:kubectl), *connection_args, *args]
+    stderr_text = ''
+    output      = Tempfile.create('kubectl_apply_stderr') do |stderr_file|
+      result      = execute(redirect_stderr(command, stderr_file.path), failonfail: false, combine: false, sensitive: true)
+      stderr_text = String.new(File.read(stderr_file.path, 100_000).to_s).force_encoding(Encoding::UTF_8).scrub
+      result
+    end
+    return output if output.exitstatus.zero?
+
+    raise Puppet::Error, failure_message(args, output.exitstatus, stderr_text)
+  end
+
+  def redirect_stderr(command, path)
+    # Puppet's execute can't send stderr to a file of its own, so the shell does
+    ['/bin/sh', '-c', 'exec "$@" 2>"$0"', path, *command]
+  end
+
+  def failure_message(args, status, stderr_text)
+    message = "kubectl #{args.first} #{resource[:kind]} #{resource.nice_name} failed with exit status #{status}"
+
+    if read_call?(args)
+      detail = error_lines(stderr_text)
+      detail.empty? ? message : "#{message}: #{detail}"
+    else
+      category = error_category(stderr_text)
+      category ? "#{message} (the server reported: #{category})" : message
+    end
+  end
+
+  def read_call?(args)
+    args.first == 'get' || (args.first == 'delete' && !args.include?('-f'))
+  end
+
+  def error_lines(text)
+    starts = ['Error from server', 'error:', 'Unable to connect', 'The connection to the server']
+    kept   = text.lines.map(&:strip).select { |line| line.start_with?(*starts) }
+
+    kept.first(3).map { |line| line.split('("', 2).first.rstrip[0, 300] }.join(' ')
+  end
+
+  def error_category(text)
+    categories = [
+      [%r{\AError from server \(AlreadyExists\)},                                              'already exists'],
+      [%r{\AError from server \(NotFound\)},                                                   'not found'],
+      [%r{\A(Error from server \((Forbidden|Unauthorized)\)|error: You must be logged in)},    'forbidden or unauthorized'],
+      [%r{\AError from server \(Conflict\)},                                                   'conflict'],
+      [%r{\AError from server \((Invalid|BadRequest)\)},                                       'invalid'],
+      [%r{\AThe [A-Za-z]+ "[^"]*" is invalid:},                                                'invalid'],
+      [%r{\A(Unable to connect to the server|The connection to the server)},                   'unable to connect'],
+    ]
+    lines = text.lines.map(&:strip)
+
+    categories.find { |pattern, _| lines.any? { |line| line.match?(pattern) } }&.last
+  end
+
+  def connection_args
+    params = []
+    params.push('--namespace', resource[:namespace]) if resource[:namespace]
+    params.push('--kubeconfig', resource[:kubeconfig]) if resource[:kubeconfig]
+    params
   end
 end

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'puppet/parameter/boolean'
+require File.expand_path('../util/k8s', __dir__)
 
 Puppet::Type.newtype(:kubectl_apply) do
   desc <<-DOC
@@ -14,17 +15,17 @@ Puppet::Type.newtype(:kubectl_apply) do
         namespace   => 'kube-system',
         kubeconfig  => '/root/.kube/config',
 
-        api_version => 'v1,
+        api_version => 'v1',
         kind        => 'Secret',
 
-        content     => {
-          type => 'bootstrap.kubernetes.io/token',
-          data => {
-            'token-id'                       => Binary.new($tokenid, '%s'),
-            'token-secret'                   => Binary.new($tokensecret, '%s'),
+        content     => Sensitive({
+          type       => 'bootstrap.kubernetes.io/token',
+          stringData => {
+            'token-id'                       => $tokenid,
+            'token-secret'                   => $tokensecret,
             'usage-bootstrap-authentication' => 'true',
           },
-        },
+        }),
       }
   DOC
 
@@ -42,15 +43,17 @@ Puppet::Type.newtype(:kubectl_apply) do
     defaultto(:present)
 
     def change_to_s(currentvalue, newvalue)
+      shown_diff = resource.shown_diff
+
       if currentvalue == :absent || currentvalue.nil?
         if provider.exists_in_cluster
-          if resource[:show_diff] && provider.resource_diff
-            "updated #{resource[:kind]} #{resource.nice_name} with #{provider.resource_diff.inspect}"
+          if shown_diff
+            "updated #{resource[:kind]} #{resource.nice_name} with #{shown_diff.inspect}"
           else
             "updated #{resource[:kind]} #{resource.nice_name}"
           end
-        elsif resource[:show_diff] && provider.resource_diff
-          "created #{resource[:kind]} #{resource.nice_name} with #{provider.resource_diff.inspect}"
+        elsif shown_diff
+          "created #{resource[:kind]} #{resource.nice_name} with #{shown_diff.inspect}"
         else
           "created #{resource[:kind]} #{resource.nice_name}"
         end
@@ -124,18 +127,23 @@ Puppet::Type.newtype(:kubectl_apply) do
   end
 
   newparam(:show_diff, boolean: true, parent: Puppet::Parameter::Boolean) do
-    desc 'Whether to display the difference when the resource changes'
+    desc 'Whether to display the difference when the resource changes. Ignored for sensitive content.'
     defaultto(:false)
   end
 
   newparam(:content) do
-    desc 'The resource content, will be used as the base for the resulting Kubernetes resource'
+    desc <<-DOC
+      The resource content, will be used as the base for the resulting Kubernetes resource.
+      May be Sensitive or hold Sensitive values, which are kept out of logs, reports and the command line and patched with --patch-file (client 1.20 or newer).
+      The stringData of a Secret is compared as base64 data. PUPPET_K8S_WARN_UNWRAPPED_SECRETS=true warns about Secrets that are not wrapped.
+    DOC
     defaultto({})
 
     validate do |value|
-      raise Puppet::Error, 'Content must be a valid content hash' unless value.is_a? Hash
+      hash = value.is_a?(Puppet::Pops::Types::PSensitiveType::Sensitive) ? value.unwrap : value
+      raise Puppet::Error, 'Content must be a valid content hash' unless hash.is_a? Hash
 
-      raise Puppet::Error, "Can't specify apiVersion or kind in content" if %w[apiVersion kind].any? { |key| value.key? key }
+      raise Puppet::Error, "Can't specify apiVersion or kind in content" if %w[apiVersion kind].any? { |key| hash.key? key }
     end
   end
 
@@ -169,5 +177,36 @@ Puppet::Type.newtype(:kubectl_apply) do
     return self[:name] unless self[:namespace]
 
     "#{self[:namespace]}/#{self[:name]}"
+  end
+
+  def secret?
+    self[:kind].to_s.casecmp?('Secret')
+  end
+
+  def sensitive_content?
+    parameter(:content)&.sensitive || Puppet::Util::K8s.sensitive?(self[:content])
+  end
+
+  def shown_diff
+    provider.resource_diff if self[:show_diff] && !sensitive_content?
+  end
+
+  def set_sensitive_parameters(sensitive_parameters) # rubocop:disable Naming/AccessorMethodName -- overrides Puppet::Type#set_sensitive_parameters
+    listed = sensitive_parameters.include?(:content)
+    parameter(:content).sensitive = true if parameter(:content) && (listed || sensitive_content?)
+    warn_about_sensitive_content
+
+    super(sensitive_parameters - [:content])
+  end
+
+  def warn_about_sensitive_content
+    return if self[:ensure].to_s == 'absent'
+
+    warning('Content of a Secret is not wrapped in Sensitive, so the catalog and PuppetDB hold its values in clear; wrap the values') if warn_unwrapped_secrets? && secret? && self[:content] != {} && !sensitive_content?
+    warning('show_diff is ignored: the difference of a sensitive object is never shown') if self[:show_diff] && sensitive_content?
+  end
+
+  def warn_unwrapped_secrets?
+    ENV['PUPPET_K8S_WARN_UNWRAPPED_SECRETS'] == 'true'
   end
 end

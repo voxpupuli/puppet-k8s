@@ -52,6 +52,7 @@ RSpec.describe kubectl_provider do
         'get',
         'Secret',
         name,
+        '--ignore-not-found',
         '--output',
         'json',
       ]
@@ -121,12 +122,10 @@ RSpec.describe kubectl_provider do
       end
 
       it 'creates the resource if not existing' do
-        file = instance_double('Tempfile')
-        expect(file).to receive(:path).and_return('/tmp/kubectl_apply')
+        file = instance_double('File', path: '/tmp/kubectl_apply')
         expect(file).to receive(:write).with(provider.resource_hash.to_json)
         expect(file).to receive(:flush)
-        expect(file).to receive(:close!)
-        expect(Tempfile).to receive(:new).with('kubectl_apply').and_return(file)
+        expect(Tempfile).to receive(:create).with('kubectl_apply').and_yield(file)
 
         expect(provider).to receive(:kubectl).with('--namespace', 'kube-system', 'create', '-f', '/tmp/kubectl_apply')
 
@@ -190,19 +189,17 @@ RSpec.describe kubectl_provider do
       end
 
       it 'applies with a patch' do
-        file = instance_double('Tempfile')
-        expect(file).to receive(:path).and_return('/tmp/kubectl_apply')
+        file = instance_double('File', path: '/tmp/kubectl_apply')
         expect(file).to receive(:write).with(provider.resource_hash.to_json)
         expect(file).to receive(:flush)
-        expect(file).to receive(:close!)
-        expect(Tempfile).to receive(:new).with('kubectl_apply').and_return(file)
+        expect(Tempfile).to receive(:create).with('kubectl_apply').and_yield(file)
 
         allow(provider).to receive(:resource_diff).and_return(provider.content_diff(upstream_data))
         allow(provider).to receive(:exists_in_cluster).and_return(true)
         expect(provider).to receive(:kubectl).with(
           '--namespace', 'kube-system',
           'patch', '-f', '/tmp/kubectl_apply',
-          '-p', '{"metadata":{"finalizers":["puppet-example"]},"data":{"token-id":"tokenid"}}',
+          '-p', '{"data":{"token-id":"tokenid"},"metadata":{"finalizers":["puppet-example"]}}',
           '--type', 'merge'
         )
 
@@ -300,12 +297,10 @@ RSpec.describe kubectl_provider do
         end
 
         it 'applies with recreation' do
-          file = instance_double('Tempfile')
-          allow(file).to receive(:path).and_return('/tmp/kubectl_apply')
+          file = instance_double('File', path: '/tmp/kubectl_apply')
           expect(file).to receive(:write).with(provider.resource_hash.to_json)
           expect(file).to receive(:flush)
-          expect(file).to receive(:close!)
-          expect(Tempfile).to receive(:new).with('kubectl_apply').and_return(file)
+          expect(Tempfile).to receive(:create).with('kubectl_apply').and_yield(file)
 
           allow(provider).to receive(:resource_diff).and_return(provider.content_diff(upstream_data))
           allow(provider).to receive(:exists_in_cluster).and_return(true)
@@ -408,6 +403,45 @@ RSpec.describe kubectl_provider do
       end
     end
 
+    context 'when a Secret is written with stringData' do
+      let(:resource_properties) do
+        {
+          ensure: :present,
+          name: name,
+          namespace: 'kube-system',
+
+          api_version: 'v1',
+          kind: 'Secret',
+
+          content: {
+            'type' => 'Opaque',
+            'data' => { 'kept' => 'a2VwdA==' },
+            'stringData' => { 'token' => 'value' },
+          },
+        }
+      end
+
+      let(:upstream_data) do
+        {
+          'apiVersion' => 'v1',
+          'kind' => 'Secret',
+          'type' => 'Opaque',
+          'metadata' => { 'name' => name, 'namespace' => 'kube-system' },
+          'data' => { 'kept' => 'a2VwdA==', 'token' => 'dmFsdWU=' },
+        }
+      end
+
+      it 'compares equal to the live object, which holds the value in base64 data' do
+        expect(provider.content_diff(upstream_data)).to eq({})
+      end
+
+      it 'patches only the changed value, in base64 data' do
+        upstream_data['data']['token'] = 'b2xk'
+
+        expect(provider.content_diff(upstream_data)).to eq('data' => { 'token' => 'dmFsdWU=' })
+      end
+    end
+
     context 'with kubeconfig' do
       let(:resource_properties) do
         {
@@ -438,6 +472,7 @@ RSpec.describe kubectl_provider do
           'get',
           'Secret',
           name,
+          '--ignore-not-found',
           '--output',
           'json',
         ]
