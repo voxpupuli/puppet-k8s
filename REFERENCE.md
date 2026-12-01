@@ -2490,7 +2490,8 @@ The apiVersion of the resource
 
 ##### <a name="-kubectl_apply--content"></a>`content`
 
-The resource content, will be used as the base for the resulting Kubernetes resource
+The resource content, will be used as the base for the resulting Kubernetes resource. The stringData of a Secret is
+compared as base64 data.
 
 Default value: `{}`
 

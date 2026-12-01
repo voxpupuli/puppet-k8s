@@ -129,7 +129,7 @@ Puppet::Type.newtype(:kubectl_apply) do
   end
 
   newparam(:content) do
-    desc 'The resource content, will be used as the base for the resulting Kubernetes resource'
+    desc 'The resource content, will be used as the base for the resulting Kubernetes resource. The stringData of a Secret is compared as base64 data.'
     defaultto({})
 
     validate do |value|
@@ -169,5 +169,9 @@ Puppet::Type.newtype(:kubectl_apply) do
     return self[:name] unless self[:namespace]
 
     "#{self[:namespace]}/#{self[:name]}"
+  end
+
+  def secret?
+    self[:kind].to_s.casecmp?('Secret')
   end
 end
