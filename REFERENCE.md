@@ -2442,17 +2442,17 @@ To encode the bootstrap token "tokenid.tokensecret" into a Kubernetes secret;
       namespace   => 'kube-system',
       kubeconfig  => '/root/.kube/config',
 
-      api_version => 'v1,
+      api_version => 'v1',
       kind        => 'Secret',
 
-      content     => {
-        type => 'bootstrap.kubernetes.io/token',
-        data => {
-          'token-id'                       => Binary.new($tokenid, '%s'),
-          'token-secret'                   => Binary.new($tokensecret, '%s'),
+      content     => Sensitive({
+        type       => 'bootstrap.kubernetes.io/token',
+        stringData => {
+          'token-id'                       => $tokenid,
+          'token-secret'                   => $tokensecret,
           'usage-bootstrap-authentication' => 'true',
         },
-      },
+      }),
     }
 
 #### Properties
@@ -2490,8 +2490,11 @@ The apiVersion of the resource
 
 ##### <a name="-kubectl_apply--content"></a>`content`
 
-The resource content, will be used as the base for the resulting Kubernetes resource. The stringData of a Secret is
-compared as base64 data.
+The resource content, will be used as the base for the resulting Kubernetes resource.
+May be Sensitive or hold Sensitive values, which are kept out of logs, reports and the command line and patched with
+--patch-file (client 1.20 or newer).
+The stringData of a Secret is compared as base64 data. PUPPET_K8S_WARN_UNWRAPPED_SECRETS=true warns about Secrets that
+are not wrapped.
 
 Default value: `{}`
 
@@ -2538,7 +2541,7 @@ The name of the resource
 
 Valid values: `true`, `false`, `yes`, `no`
 
-Whether to display the difference when the resource changes
+Whether to display the difference when the resource changes. Ignored for sensitive content.
 
 Default value: `false`
 

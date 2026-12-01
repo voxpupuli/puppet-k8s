@@ -4,6 +4,45 @@ require 'spec_helper'
 require File.expand_path('../../../../lib/puppet/util/k8s', __dir__)
 
 describe Puppet::Util::K8s do
+  let(:sensitive_class) { Puppet::Pops::Types::PSensitiveType::Sensitive }
+  let(:deferred_class)  { Puppet::Pops::Evaluator::DeferredValue }
+
+  describe '.sensitive?' do
+    it { expect(described_class.sensitive?({ 'a' => { 'b' => 'c' } })).to be false }
+    it { expect(described_class.sensitive?({ 'a' => [{ 'b' => sensitive_class.new('c') }] })).to be true }
+    it { expect(described_class.sensitive?(sensitive_class.new({}))).to be true }
+    it { expect(described_class.sensitive?({ 'a' => deferred_class.new(proc { 'c' }) })).to be true }
+  end
+
+  describe '.unwrap' do
+    it 'returns a copy without wrappers, so the original stays wrapped' do
+      original = { 'a' => { 'b' => sensitive_class.new('c') }, 'list' => [sensitive_class.new('d'), 'e'] }
+
+      expect(described_class.unwrap(original)).to eq('a' => { 'b' => 'c' }, 'list' => %w[d e])
+      expect(original['a']['b']).to be_a(sensitive_class)
+    end
+
+    it 'unwraps a top-level Sensitive Hash' do
+      expect(described_class.unwrap(sensitive_class.new({ 'a' => 'b' }))).to eq('a' => 'b')
+    end
+
+    it 'resolves a nested Deferred value, also when its result is Sensitive' do
+      value = { 'a' => deferred_class.new(proc { sensitive_class.new('c') }) }
+
+      expect(described_class.unwrap(value)).to eq('a' => 'c')
+    end
+
+    it 'serializes to JSON without the redaction text' do
+      expect(described_class.unwrap({ 'a' => sensitive_class.new('c') }).to_json).to eq('{"a":"c"}')
+    end
+
+    it 'names no value when a Deferred value fails' do
+      value = { 'a' => deferred_class.new(proc { raise 'planted-value' }) }
+
+      expect { described_class.unwrap(value) }.to raise_error(Puppet::Error, 'Could not resolve a Deferred value in content (RuntimeError)')
+    end
+  end
+
   describe '.fold_string_data' do
     it 'folds stringData into base64 data and drops stringData' do
       content = { 'type' => 'Opaque', 'data' => { 'kept' => 'a2VwdA==' }, 'stringData' => { 'new' => 'value' } }

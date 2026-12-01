@@ -5,6 +5,40 @@ require 'base64'
 module Puppet::Util
   # Utility methods for K8s
   module K8s
+    def self.sensitive?(value)
+      case value
+      when Puppet::Pops::Types::PSensitiveType::Sensitive, Puppet::Pops::Evaluator::DeferredValue
+        true
+      when Hash
+        value.each_value.any? { |v| sensitive?(v) }
+      when Array
+        value.any? { |v| sensitive?(v) }
+      else
+        false
+      end
+    end
+
+    def self.unwrap(value)
+      case value
+      when Puppet::Pops::Types::PSensitiveType::Sensitive
+        unwrap(value.unwrap)
+      when Puppet::Pops::Evaluator::DeferredValue
+        unwrap(resolve_deferred(value))
+      when Hash
+        value.transform_values { |v| unwrap(v) }
+      when Array
+        value.map { |v| unwrap(v) }
+      else
+        value
+      end
+    end
+
+    def self.resolve_deferred(deferred)
+      deferred.resolve
+    rescue StandardError => e
+      raise Puppet::Error, "Could not resolve a Deferred value in content (#{e.class})"
+    end
+
     # The API server never returns stringData, so fold it into base64 data to compare with the live object
     def self.fold_string_data(content)
       string_key = content.keys.find { |k| k.to_s == 'stringData' }
@@ -17,6 +51,11 @@ module Puppet::Util
       encoded  = string_data.to_h { |k, v| [k.to_s, v.nil? ? nil : Base64.strict_encode64(v.to_s)] }
 
       content.reject { |k, _| k == string_key }.merge(data_key => (content[data_key] || {}).merge(encoded))
+    end
+
+    def self.desired_content(content, secret)
+      plain = unwrap(content)
+      secret ? fold_string_data(plain) : plain
     end
 
     def self.content_diff(local, content)
