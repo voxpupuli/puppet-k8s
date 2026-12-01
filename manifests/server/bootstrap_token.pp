@@ -55,9 +55,9 @@ define k8s::server::bootstrap_token (
     api_version => 'v1',
     kind        => 'Secret',
 
-    content     => {
+    content     => Sensitive({
       'type' => 'bootstrap.kubernetes.io/token',
       'data' => $_secret_data,
-    }.deep_merge($addn_data),
+    }.deep_merge($addn_data)),
   }
 }
